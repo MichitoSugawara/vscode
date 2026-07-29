@@ -1,5 +1,7 @@
 //! The document model.
 
+use std::borrow::Cow;
+
 use ropey::Rope;
 
 use crate::edit::TextEdit;
@@ -60,6 +62,48 @@ impl Default for EndOfLine {
 	}
 }
 
+/// A set of byte values, tested in constant time.
+///
+/// Used for the tokenizer's "can this line change my state?" pre-check, where a
+/// linear scan over a handful of needles would cost more than the check saves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ByteSet([u64; 4]);
+
+impl ByteSet {
+	pub const EMPTY: ByteSet = ByteSet([0; 4]);
+
+	pub const fn from_bytes(bytes: &[u8]) -> Self {
+		let mut bits = [0u64; 4];
+		let mut index = 0;
+		while index < bytes.len() {
+			let byte = bytes[index];
+			bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+			index += 1;
+		}
+		ByteSet(bits)
+	}
+
+	/// Adds the first byte of `text`, which is what decides whether a delimiter
+	/// could start on a line.
+	pub const fn with_first_byte_of(mut self, text: &str) -> Self {
+		let bytes = text.as_bytes();
+		if !bytes.is_empty() {
+			let byte = bytes[0];
+			self.0[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+		}
+		self
+	}
+
+	#[inline]
+	pub const fn contains(&self, byte: u8) -> bool {
+		self.0[(byte >> 6) as usize] & (1u64 << (byte & 63)) != 0
+	}
+
+	pub const fn is_empty(&self) -> bool {
+		self.0[0] == 0 && self.0[1] == 0 && self.0[2] == 0 && self.0[3] == 0
+	}
+}
+
 /// Result of decoding raw file bytes.
 #[derive(Clone, Debug)]
 pub struct DecodedText {
@@ -102,13 +146,16 @@ impl TextBuffer {
 	#[allow(clippy::should_implement_trait)]
 	pub fn from_str(text: &str) -> Self {
 		let eol = EndOfLine::detect(text).unwrap_or_default();
-		let normalized = if text.contains('\r') {
-			text.replace("\r\n", "\n").replace('\r', "\n")
+		// Only pay for a copy when there is something to rewrite. Building the
+		// rope straight from the borrowed text keeps peak memory at one copy of
+		// the file instead of two, which matters on a 50 MB document.
+		let rope = if text.contains('\r') {
+			Rope::from_str(&text.replace("\r\n", "\n").replace('\r', "\n"))
 		} else {
-			text.to_owned()
+			Rope::from_str(text)
 		};
 		Self {
-			rope: Rope::from_str(&normalized),
+			rope,
 			eol,
 			bom: false,
 			version: 0,
@@ -122,9 +169,11 @@ impl TextBuffer {
 		} else {
 			(bytes, false)
 		};
-		let (text, had_invalid_utf8) = match std::str::from_utf8(body) {
-			Ok(s) => (s.to_owned(), false),
-			Err(_) => (String::from_utf8_lossy(body).into_owned(), true),
+		// Valid UTF-8 — the overwhelmingly common case — is borrowed straight
+		// from the caller's bytes; only malformed input needs a repaired copy.
+		let (text, had_invalid_utf8): (Cow<'_, str>, bool) = match std::str::from_utf8(body) {
+			Ok(text) => (Cow::Borrowed(text), false),
+			Err(_) => (String::from_utf8_lossy(body), true),
 		};
 		let mut buffer = TextBuffer::from_str(&text);
 		buffer.bom = bom;
@@ -244,6 +293,91 @@ impl TextBuffer {
 
 	pub fn line_chars(&self, line: usize) -> Vec<char> {
 		self.line_text(line).chars().collect()
+	}
+
+	/// Runs `body` on a line's text, borrowing it from the rope where possible.
+	///
+	/// Lines almost always sit inside a single rope chunk, so this hands out a
+	/// borrowed `&str` and allocates nothing; only a line straddling a chunk
+	/// boundary falls back to a copy.
+	pub fn with_line<R>(&self, line: usize, body: impl FnOnce(&str) -> R) -> R {
+		if line >= self.line_count() {
+			return body("");
+		}
+		let start = self.rope.line_to_char(line);
+		let end = start + self.line_len(line);
+		let slice = self.rope.slice(start..end);
+		match slice.as_str() {
+			Some(text) => body(text),
+			None => body(&slice.to_string()),
+		}
+	}
+
+	/// Visits `count` lines starting at `from`, in order, without a tree descent
+	/// per line.
+	///
+	/// Random-accessing `line(i)` costs a walk down the rope every time, which
+	/// dominates any sequential pass over a large document. Walking with the
+	/// rope's own iterator turns that back into a linear scan.
+	pub fn for_each_line(&self, from: usize, count: usize, mut body: impl FnMut(&str)) {
+		self.for_each_line_while(from, count, |text| {
+			body(text);
+			true
+		});
+	}
+
+	/// Visits lines including their terminator, skipping the work of trimming it.
+	///
+	/// Only for scanners that do not care about the trailing newline — the
+	/// tokenizer's state pass, for instance. Trimming means measuring the slice
+	/// and re-slicing it for every line, which is pure overhead there.
+	pub fn for_each_line_with_terminator(&self, from: usize, count: usize, mut body: impl FnMut(&str)) {
+		if from >= self.line_count() || count == 0 {
+			return;
+		}
+		for slice in self.rope.lines_at(from).take(count) {
+			match slice.as_str() {
+				Some(text) => body(text),
+				None => body(&slice.to_string()),
+			}
+		}
+	}
+
+	/// Like [`TextBuffer::for_each_line`], but stops as soon as `body` returns
+	/// `false` — for scans that can finish before the end of the document.
+	pub fn for_each_line_while(&self, from: usize, count: usize, mut body: impl FnMut(&str) -> bool) {
+		if from >= self.line_count() || count == 0 {
+			return;
+		}
+		for slice in self.rope.lines_at(from).take(count) {
+			let len = slice.len_chars();
+			let trimmed = if len > 0 && slice.char(len - 1) == '\n' {
+				slice.slice(..len - 1)
+			} else {
+				slice
+			};
+			let keep_going = match trimmed.as_str() {
+				Some(text) => body(text),
+				None => body(&trimmed.to_string()),
+			};
+			if !keep_going {
+				return;
+			}
+		}
+	}
+
+	/// Whether a line contains any of `needles`, without copying the line.
+	///
+	/// This is the cheap pre-check that lets the tokenizer skip lines which
+	/// cannot possibly change its state — the overwhelming majority of them.
+	pub fn line_has_any(&self, line: usize, needles: &ByteSet) -> bool {
+		if line >= self.line_count() {
+			return false;
+		}
+		self.rope
+			.line(line)
+			.chunks()
+			.any(|chunk| chunk.bytes().any(|byte| needles.contains(byte)))
 	}
 
 	/// Converts a position into a character offset, clamping out-of-range input.
@@ -418,6 +552,70 @@ impl TextBuffer {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn byte_sets_answer_membership() {
+		let set = ByteSet::from_bytes(b"/*");
+		assert!(set.contains(b'/'));
+		assert!(set.contains(b'*'));
+		assert!(!set.contains(b'x'));
+		assert!(!ByteSet::EMPTY.contains(b'/'));
+		assert!(ByteSet::EMPTY.is_empty());
+		assert!(!set.is_empty());
+	}
+
+	#[test]
+	fn byte_sets_take_the_first_byte_of_a_delimiter() {
+		let set = ByteSet::EMPTY
+			.with_first_byte_of("\"\"\"")
+			.with_first_byte_of("`");
+		assert!(set.contains(b'"'));
+		assert!(set.contains(b'`'));
+		assert!(!set.contains(b'\''));
+		// An empty delimiter adds nothing.
+		assert!(ByteSet::EMPTY.with_first_byte_of("").is_empty());
+	}
+
+	#[test]
+	fn with_line_matches_line_text() {
+		let buffer = TextBuffer::from_str("first\nsecond 日本語\n\nlast");
+		for line in 0..buffer.line_count() {
+			assert_eq!(
+				buffer.with_line(line, |text| text.to_owned()),
+				buffer.line_text(line)
+			);
+		}
+		assert_eq!(buffer.with_line(99, |text| text.to_owned()), "");
+	}
+
+	#[test]
+	fn with_line_handles_lines_larger_than_a_rope_chunk() {
+		// Well past ropey's chunk size, so the slice cannot be contiguous and the
+		// copying fallback is exercised.
+		let long = "x".repeat(100_000);
+		let buffer = TextBuffer::from_str(&format!("a\n{long}\nb"));
+		assert_eq!(buffer.with_line(1, |text| text.len()), long.len());
+		assert_eq!(buffer.with_line(1, |text| text.to_owned()), long);
+	}
+
+	#[test]
+	fn line_membership_avoids_copying_the_line() {
+		let buffer = TextBuffer::from_str("plain line\nhas /* a comment\nlast");
+		let set = ByteSet::from_bytes(b"/*");
+		assert!(!buffer.line_has_any(0, &set));
+		assert!(buffer.line_has_any(1, &set));
+		assert!(!buffer.line_has_any(2, &set));
+		// Out of range is simply "no".
+		assert!(!buffer.line_has_any(99, &set));
+	}
+
+	#[test]
+	fn line_membership_sees_multibyte_content() {
+		let buffer = TextBuffer::from_str("日本語 `code`\nplain 日本語");
+		let set = ByteSet::from_bytes(b"`");
+		assert!(buffer.line_has_any(0, &set));
+		assert!(!buffer.line_has_any(1, &set));
+	}
 
 	#[test]
 	fn detects_and_preserves_crlf() {

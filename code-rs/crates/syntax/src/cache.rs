@@ -5,11 +5,11 @@
 //! tokenized on demand, so opening a 100k-line file costs nothing until it is
 //! scrolled.
 
-use code_rs_text::{Position, Range, TextBuffer};
+use code_rs_text::{ByteSet, Position, Range, TextBuffer};
 
-use crate::language::LanguageId;
+use crate::language::{state_change_bytes, LanguageId};
 use crate::token::{Token, TokenKind};
-use crate::tokenizer::{tokenize_line, LineState};
+use crate::tokenizer::{next_line_state, tokenize_line, LineState};
 
 /// How far bracket matching will scan before giving up.
 const BRACKET_SCAN_LINE_LIMIT: usize = 10_000;
@@ -21,6 +21,9 @@ pub struct TokenCache {
 	start_states: Vec<LineState>,
 	/// Number of leading entries in `start_states` known to be correct.
 	valid_lines: usize,
+	/// Bytes that could make a line change the tokenizer state; a line holding
+	/// none of them is skipped without being lexed.
+	state_bytes: ByteSet,
 }
 
 impl TokenCache {
@@ -29,6 +32,7 @@ impl TokenCache {
 			language,
 			start_states: vec![LineState::Normal],
 			valid_lines: 1,
+			state_bytes: state_change_bytes(language),
 		}
 	}
 
@@ -39,6 +43,7 @@ impl TokenCache {
 	pub fn set_language(&mut self, language: LanguageId) {
 		if self.language != language {
 			self.language = language;
+			self.state_bytes = state_change_bytes(language);
 			self.reset();
 		}
 	}
@@ -70,13 +75,35 @@ impl TokenCache {
 		self.valid_lines = self.valid_lines.min(self.start_states.len());
 
 		let target = (upto_line + 1).min(line_count);
-		while self.valid_lines < target {
-			let line = self.valid_lines - 1;
-			let chars = buffer.line_chars(line);
-			let (_, next) = tokenize_line(self.language, &chars, self.start_states[line]);
-			self.start_states[self.valid_lines] = next;
-			self.valid_lines += 1;
+		if self.valid_lines >= target {
+			return;
 		}
+
+		// Jumping deep into a large file means learning the state at every line
+		// in between. Three things make that cheap: the lines are walked with
+		// one sequential pass instead of a tree descent each, a line holding
+		// none of the state bytes cannot change the state and is skipped
+		// outright, and the few that remain are scanned for state only — never
+		// tokenized into vectors that would be thrown away.
+		let language = self.language;
+		let needles = self.state_bytes;
+		let first = self.valid_lines - 1;
+		let count = target - self.valid_lines;
+		let mut state = self.start_states[first];
+		let mut cursor = self.valid_lines;
+		let states = &mut self.start_states;
+
+		// The trailing newline is irrelevant to every state scanner, so the lines
+		// come through untrimmed and the rope is spared a measure-and-reslice per
+		// line.
+		buffer.for_each_line_with_terminator(first, count, |text| {
+			if text.bytes().any(|byte| needles.contains(byte)) {
+				state = next_line_state(language, text, state);
+			}
+			states[cursor] = state;
+			cursor += 1;
+		});
+		self.valid_lines = cursor;
 	}
 
 	/// Tokenizer state at the start of `line`.

@@ -467,6 +467,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "code-rs-bench"
+version = "0.1.0"
+dependencies = [
+ "code-rs-editor",
+ "code-rs-fs",
+ "code-rs-syntax",
+ "code-rs-text",
+]
+
+[[package]]
 name = "code-rs-config"
 version = "0.1.0"
 dependencies = [

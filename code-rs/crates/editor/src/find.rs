@@ -14,6 +14,11 @@ pub struct FindOptions {
 	pub whole_word: bool,
 }
 
+/// Upper bound on collected matches. A query like `e` over a large file has
+/// hundreds of thousands of hits and nobody can use them; the count stops here
+/// and the widget says so.
+pub const MAX_MATCHES: usize = 20_000;
+
 #[derive(Clone, Debug, Default)]
 pub struct FindState {
 	pub options: FindOptions,
@@ -21,6 +26,8 @@ pub struct FindState {
 	current: Option<usize>,
 	/// Cleared whenever the document or the query changes.
 	valid: bool,
+	/// `MAX_MATCHES` was reached and the scan stopped early.
+	truncated: bool,
 	error: Option<String>,
 }
 
@@ -86,9 +93,15 @@ impl FindState {
 		self.matches(buffer).len()
 	}
 
+	/// Whether the match list stopped at [`MAX_MATCHES`].
+	pub fn is_truncated(&self) -> bool {
+		self.truncated
+	}
+
 	fn recompute(&mut self, buffer: &TextBuffer) {
 		self.valid = true;
 		self.matches.clear();
+		self.truncated = false;
 		self.error = None;
 		if self.options.query.is_empty() {
 			self.current = None;
@@ -103,6 +116,58 @@ impl FindState {
 			}
 		};
 
+		if self.pattern_may_span_lines() {
+			self.recompute_across_lines(buffer, &regex);
+		} else {
+			self.recompute_by_line(buffer, &regex);
+		}
+
+		if let Some(current) = self.current {
+			if current >= self.matches.len() {
+				self.current = None;
+			}
+		}
+	}
+
+	/// Whether the pattern could match text containing a line break.
+	///
+	/// Almost no real query does, and the answer decides whether the document
+	/// has to be flattened into one string or can be scanned line by line. When
+	/// in doubt this says yes, so an exotic pattern is slow rather than wrong.
+	fn pattern_may_span_lines(&self) -> bool {
+		if !self.options.regex {
+			return self.options.query.contains('\n');
+		}
+		// `.` does not match a newline unless `(?s)` is set, but these all can.
+		const HINTS: [&str; 9] = [r"\n", r"\r", "(?s", r"\s", r"\D", r"\W", r"\v", "[^", r"\p"];
+		HINTS.iter().any(|hint| self.options.query.contains(hint))
+	}
+
+	/// The fast path: one sequential pass, positions built from the line index.
+	fn recompute_by_line(&mut self, buffer: &TextBuffer, regex: &Regex) {
+		let matches = &mut self.matches;
+		let truncated = &mut self.truncated;
+		let mut line = 0usize;
+		buffer.for_each_line_while(0, buffer.line_count(), |text| {
+			for found in regex.find_iter(text) {
+				if found.start() == found.end() {
+					continue;
+				}
+				let start = text[..found.start()].chars().count();
+				let end = start + text[found.start()..found.end()].chars().count();
+				matches.push(Range::line_span(line, start, end));
+				if matches.len() >= MAX_MATCHES {
+					*truncated = true;
+					return false;
+				}
+			}
+			line += 1;
+			true
+		});
+	}
+
+	/// The general path, used when a match could contain a line break.
+	fn recompute_across_lines(&mut self, buffer: &TextBuffer, regex: &Regex) {
 		let text = buffer.text();
 		let mut char_offset = 0usize;
 		let mut byte_cursor = 0usize;
@@ -118,10 +183,9 @@ impl FindState {
 				buffer.position_of(start),
 				buffer.position_of(char_offset),
 			));
-		}
-		if let Some(current) = self.current {
-			if current >= self.matches.len() {
-				self.current = None;
+			if self.matches.len() >= MAX_MATCHES {
+				self.truncated = true;
+				break;
 			}
 		}
 	}

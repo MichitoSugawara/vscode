@@ -7,7 +7,7 @@
 //! Tokens always cover the whole line without gaps or overlaps, so a renderer
 //! can walk them start to finish and never has to reason about uncovered text.
 
-use crate::language::{classify_word, CodeSpec, LanguageId, PropertyRule, Syntax, WordClass};
+use crate::language::{classify_word, CodeSpec, LanguageId, PropertyRule, StringSpec, Syntax, WordClass};
 use crate::token::{Token, TokenKind};
 
 /// Tokenizer state carried across line boundaries.
@@ -614,6 +614,236 @@ fn markup_attributes(line: &[char], mut i: usize, tokens: &mut Vec<Token>, state
 	i
 }
 
+// ---------------------------------------------------------------------------
+// State-only scanning
+// ---------------------------------------------------------------------------
+
+/// Computes the state a line leaves behind, without producing tokens.
+///
+/// Walking to line *n* of a large file only needs the state at each step, not
+/// the colours. Building token vectors for a hundred thousand lines just to
+/// throw them away was the bulk of the cost of jumping into a big document.
+///
+/// This must agree with `tokenize_line(..).1` for every input; the tests hold
+/// the two against each other across all languages and start states.
+pub fn next_line_state(language: LanguageId, line: &str, state: LineState) -> LineState {
+	match language.get().syntax {
+		Syntax::Code(spec) => code_next_state(
+			spec,
+			crate::language::scan_start_bytes(language),
+			line.as_bytes(),
+			state,
+		),
+		Syntax::Markdown => markdown_next_state(line, state),
+		Syntax::Markup => markup_next_state(line.as_bytes(), state),
+		Syntax::Plain => LineState::Normal,
+	}
+}
+
+/// Delimiters are ASCII, and a UTF-8 continuation byte can never equal an ASCII
+/// one, so byte comparison is safe on arbitrary text.
+fn byte_match(bytes: &[u8], at: usize, pattern: &str) -> bool {
+	let pattern = pattern.as_bytes();
+	at + pattern.len() <= bytes.len() && &bytes[at..at + pattern.len()] == pattern
+}
+
+fn find_from(bytes: &[u8], from: usize, pattern: &str) -> Option<usize> {
+	if pattern.is_empty() || from > bytes.len() {
+		return None;
+	}
+	(from..=bytes.len().saturating_sub(pattern.len())).find(|index| byte_match(bytes, *index, pattern))
+}
+
+/// Index just past the closing delimiter, or `None` when the literal runs to
+/// the end of the line.
+fn string_end(bytes: &[u8], from: usize, spec: &StringSpec) -> Option<usize> {
+	let escape = spec.escape.map(|escape| escape as u8);
+	let mut index = from;
+	while index < bytes.len() {
+		if let Some(escape) = escape {
+			if bytes[index] == escape && index + 1 < bytes.len() {
+				index += 2;
+				continue;
+			}
+		}
+		if byte_match(bytes, index, spec.close) {
+			return Some(index + spec.close.len());
+		}
+		index += 1;
+	}
+	None
+}
+
+/// The longest string delimiter opening at `at`, so `"""` wins over `"`.
+fn string_open_at(spec: &CodeSpec, bytes: &[u8], at: usize) -> Option<usize> {
+	let mut best: Option<(usize, usize)> = None;
+	for (index, string) in spec.strings.iter().enumerate() {
+		if byte_match(bytes, at, string.open) {
+			let length = string.open.len();
+			if best.is_none_or(|(_, best_length)| length > best_length) {
+				best = Some((index, length));
+			}
+		}
+	}
+	best.map(|(index, _)| index)
+}
+
+fn code_next_state(
+	spec: &CodeSpec,
+	starts: code_rs_text::ByteSet,
+	bytes: &[u8],
+	state: LineState,
+) -> LineState {
+	let mut index = 0usize;
+
+	// Finish whatever the previous line left open.
+	match state {
+		LineState::BlockComment(open_index) => {
+			let Some((_, close)) = spec.block_comments.get(open_index as usize) else {
+				return LineState::Normal;
+			};
+			match find_from(bytes, 0, close) {
+				Some(found) => index = found + close.len(),
+				None => return LineState::BlockComment(open_index),
+			}
+		}
+		LineState::MultilineString(string_index) => {
+			let Some(string) = spec.strings.get(string_index as usize) else {
+				return LineState::Normal;
+			};
+			match string_end(bytes, 0, string) {
+				Some(found) => index = found,
+				None => return LineState::MultilineString(string_index),
+			}
+		}
+		_ => {}
+	}
+
+	while index < bytes.len() {
+		// Nothing here can begin a comment or a literal, so step over it without
+		// testing a single delimiter. On ordinary code this is most of the line.
+		if !starts.contains(bytes[index]) {
+			index += 1;
+			continue;
+		}
+
+		// A line comment swallows the rest of the line and ends in `Normal`.
+		if spec
+			.line_comments
+			.iter()
+			.any(|prefix| byte_match(bytes, index, prefix))
+		{
+			return LineState::Normal;
+		}
+
+		if let Some((comment_index, (open, close))) = spec
+			.block_comments
+			.iter()
+			.enumerate()
+			.find(|(_, (open, _))| byte_match(bytes, index, open))
+		{
+			match find_from(bytes, index + open.len(), close) {
+				Some(found) => {
+					index = found + close.len();
+					continue;
+				}
+				None => return LineState::BlockComment(comment_index as u8),
+			}
+		}
+
+		if let Some(string_index) = string_open_at(spec, bytes, index) {
+			let string = spec.strings[string_index];
+			match string_end(bytes, index + string.open.len(), &string) {
+				Some(found) => {
+					index = found;
+					continue;
+				}
+				None => {
+					return if string.multiline {
+						LineState::MultilineString(string_index as u8)
+					} else {
+						// An unterminated single-line literal stops at the break.
+						LineState::Normal
+					};
+				}
+			}
+		}
+
+		index += 1;
+	}
+	LineState::Normal
+}
+
+fn markdown_next_state(line: &str, state: LineState) -> LineState {
+	let indent = line.len() - line.trim_start().len();
+	let rest = &line[indent..];
+	let is_fence = rest.starts_with("```") || rest.starts_with("~~~");
+	if state == LineState::CodeFence {
+		if is_fence {
+			LineState::Normal
+		} else {
+			LineState::CodeFence
+		}
+	} else if is_fence {
+		LineState::CodeFence
+	} else {
+		LineState::Normal
+	}
+}
+
+fn markup_next_state(bytes: &[u8], state: LineState) -> LineState {
+	let mut index = 0usize;
+	let mut state = state;
+
+	if state == LineState::MarkupComment {
+		match find_from(bytes, 0, "-->") {
+			Some(found) => {
+				index = found + 3;
+				state = LineState::Normal;
+			}
+			None => return LineState::MarkupComment,
+		}
+	}
+
+	while index < bytes.len() {
+		if state == LineState::InTag {
+			// Quoted attribute values may contain `>`, so they are skipped whole.
+			match bytes[index] {
+				b'"' | b'\'' => {
+					let quote = bytes[index];
+					index += 1;
+					while index < bytes.len() && bytes[index] != quote {
+						index += 1;
+					}
+					index = (index + 1).min(bytes.len());
+				}
+				b'>' => {
+					index += 1;
+					state = LineState::Normal;
+				}
+				_ => index += 1,
+			}
+			continue;
+		}
+		if byte_match(bytes, index, "<!--") {
+			match find_from(bytes, index + 4, "-->") {
+				Some(found) => {
+					index = found + 3;
+					continue;
+				}
+				None => return LineState::MarkupComment,
+			}
+		}
+		if bytes[index] == b'<' {
+			state = LineState::InTag;
+			index += 1;
+			continue;
+		}
+		index += 1;
+	}
+	state
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -651,6 +881,139 @@ mod tests {
 			cursor = token.end;
 		}
 		assert_eq!(cursor, chars.len(), "tokens do not reach end of {text:?}");
+	}
+
+	/// Start states a language can actually be in.
+	fn reachable_states(language: crate::language::LanguageId) -> Vec<LineState> {
+		let mut states = vec![LineState::Normal];
+		match language.get().syntax {
+			Syntax::Code(spec) => {
+				for index in 0..spec.block_comments.len() {
+					states.push(LineState::BlockComment(index as u8));
+				}
+				for (index, string) in spec.strings.iter().enumerate() {
+					if string.multiline {
+						states.push(LineState::MultilineString(index as u8));
+					}
+				}
+			}
+			Syntax::Markdown => states.push(LineState::CodeFence),
+			Syntax::Markup => {
+				states.push(LineState::InTag);
+				states.push(LineState::MarkupComment);
+			}
+			Syntax::Plain => {}
+		}
+		states
+	}
+
+	/// Lines chosen to exercise every construct that can carry state across a
+	/// line break, plus the near misses that must not.
+	const STATE_CORPUS: &[&str] = &[
+		"",
+		"    ",
+		"let value = compute(1, 2);",
+		"// a line comment",
+		"/// documentation",
+		"# a hash comment",
+		"code(); // trailing",
+		"/* opens a block comment",
+		"still inside the block",
+		"closes it */ and continues",
+		"/* opens */ and /* opens again",
+		"a /* b */ c /* d */ e",
+		"*/ stray close",
+		r#"let s = "a string";"#,
+		r#"let s = "unterminated"#,
+		r#"let s = "with \" an escape";"#,
+		r#"let s = "ends with a backslash\\";"#,
+		"let c = 'x';",
+		"let lifetime: &'a str = x;",
+		"`a template literal`",
+		"`an unterminated template",
+		r#""""a python docstring"#,
+		"still in the docstring",
+		r#"ends it""" then code()"#,
+		"'''another kind",
+		"ends it''' then code()",
+		r#"key: "value", other: 42"#,
+		"```rust",
+		"```",
+		"~~~",
+		"text with ``inline code``",
+		r#"<div class="a">text</div>"#,
+		"<div",
+		r#"  class="b">"#,
+		"<!-- a comment -->",
+		"<!-- opens",
+		"closes --><p>",
+		r#"<a href="x>y">tricky</a>"#,
+		"<br/>",
+		"日本語 // コメント",
+		r#"値 = "文字列""#,
+		"x = 1'000;",
+		"$VAR and ${OTHER}",
+		"a-b-c: value;",
+		"@media screen {",
+	];
+
+	#[test]
+	fn the_state_only_scanner_agrees_with_the_tokenizer() {
+		for language in crate::language::all_languages() {
+			for state in reachable_states(language) {
+				for line in STATE_CORPUS {
+					let chars: Vec<char> = line.chars().collect();
+					let expected = tokenize_line(language, &chars, state).1;
+					let actual = next_line_state(language, line, state);
+					assert_eq!(
+						actual,
+						expected,
+						"{} diverged on {line:?} from {state:?}",
+						language.get().id
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn the_state_only_scanner_agrees_over_whole_documents() {
+		// Running documents through both paths catches divergence that only
+		// appears once a state has been carried across several lines.
+		let documents: &[(&str, &str)] = &[
+			(
+				"rust",
+				"fn a() {\n/* one\ntwo */\nlet s = \"x\";\n/* unterminated\nmore\n",
+			),
+			(
+				"typescript",
+				"const a = `one\ntwo`;\nconst b = /* c */ 1;\nconst d = `open\n",
+			),
+			(
+				"python",
+				"def f():\n    \"\"\"doc\n    more\n    \"\"\"\n    return 1\n",
+			),
+			(
+				"html",
+				"<div\n  class=\"a\">\n<!-- c\nd -->\n<p>text</p>\n<span attr=\"a>b\">\n",
+			),
+			("markdown", "# t\n```rust\nfn a() {}\n```\ntext\n~~~\nraw\n~~~\n"),
+			("json", "{\n  \"a\": \"b\",\n  /* c */ \"d\": 1\n}\n"),
+			("go", "func a() {\n\ts := `raw\nstring`\n\t// c\n}\n"),
+			("css", "/* header */\n.a {\n  color: red;\n}\n/* open\n"),
+		];
+
+		for (id, document) in documents {
+			let language = crate::language::language_by_id(id).unwrap();
+			let mut fast = LineState::Normal;
+			let mut slow = LineState::Normal;
+			for (number, line) in document.lines().enumerate() {
+				let chars: Vec<char> = line.chars().collect();
+				slow = tokenize_line(language, &chars, slow).1;
+				fast = next_line_state(language, line, fast);
+				assert_eq!(fast, slow, "{id} diverged at line {number}: {line:?}");
+			}
+		}
 	}
 
 	#[test]

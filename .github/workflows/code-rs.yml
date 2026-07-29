@@ -70,6 +70,12 @@ jobs:
       - name: Smoke test
         run: cargo run --release --bin code-rs -- --no-restore --screenshot 100x30 crates/text/src/lib.rs
 
+      # Prints the timing table, and fails if a keystroke-path operation has
+      # regressed by an order of magnitude. The tolerance is loose on purpose —
+      # CI machines are shared, so this catches breakage, not noise.
+      - name: Benchmarks
+        run: cargo run --release -p code-rs-bench -- --check
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:

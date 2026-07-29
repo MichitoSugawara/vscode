@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use code_rs_text::ByteSet;
+
 /// How a language marks object keys / properties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropertyRule {
@@ -789,6 +791,69 @@ struct Tables {
 	control: HashSet<&'static str>,
 	types: HashSet<&'static str>,
 	constants: HashSet<&'static str>,
+	/// Bytes that could begin or end a construct spanning a line break.
+	state_bytes: ByteSet,
+	/// Bytes that could begin *any* construct the state scanner cares about.
+	scan_bytes: ByteSet,
+}
+
+/// Bytes at which the state scanner has to stop and test its delimiters.
+///
+/// Every construct it cares about — line comments, block comments, string
+/// literals — begins with one of these. Anything else can be stepped over with
+/// a single bitmap test instead of a comparison against every delimiter the
+/// language defines, which on ordinary code is most of every line.
+fn scan_bytes_for(language: &Language) -> ByteSet {
+	match language.syntax {
+		Syntax::Code(spec) => {
+			let mut set = ByteSet::EMPTY;
+			for prefix in spec.line_comments {
+				set = set.with_first_byte_of(prefix);
+			}
+			for (open, _) in spec.block_comments {
+				set = set.with_first_byte_of(open);
+			}
+			for string in spec.strings {
+				set = set.with_first_byte_of(string.open);
+			}
+			set
+		}
+		Syntax::Markdown => ByteSet::from_bytes(b"`~"),
+		Syntax::Markup => ByteSet::from_bytes(b"<>-\"'"),
+		Syntax::Plain => ByteSet::EMPTY,
+	}
+}
+
+/// The bytes a line must contain before it can possibly change the tokenizer's
+/// state.
+///
+/// Single-line strings are deliberately absent: an unterminated one stops at the
+/// line break, so a bare `"` can never carry state to the next line. That is
+/// what makes the check worth doing — quotes are everywhere, block comments and
+/// multi-line strings are rare.
+fn state_bytes_for(language: &Language) -> ByteSet {
+	match language.syntax {
+		Syntax::Code(spec) => {
+			let mut set = ByteSet::EMPTY;
+			for (open, close) in spec.block_comments {
+				set = set.with_first_byte_of(open).with_first_byte_of(close);
+			}
+			for string in spec.strings {
+				if string.multiline {
+					set = set
+						.with_first_byte_of(string.open)
+						.with_first_byte_of(string.close);
+				}
+			}
+			set
+		}
+		// Fenced code blocks.
+		Syntax::Markdown => ByteSet::from_bytes(b"`~"),
+		// `<!--`, `-->`, and an unclosed `<tag` carrying into the next line.
+		Syntax::Markup => ByteSet::from_bytes(b"<>-"),
+		// Plain text has exactly one state.
+		Syntax::Plain => ByteSet::EMPTY,
+	}
 }
 
 static TABLES: OnceLock<Vec<Tables>> = OnceLock::new();
@@ -807,6 +872,8 @@ fn tables() -> &'static [Tables] {
 					control: spec.control_keywords.iter().copied().collect(),
 					types: spec.types.iter().copied().collect(),
 					constants: spec.constants.iter().copied().collect(),
+					state_bytes: state_bytes_for(lang),
+					scan_bytes: scan_bytes_for(lang),
 				}
 			})
 			.collect()
@@ -821,6 +888,19 @@ pub enum WordClass {
 	Type,
 	Constant,
 	Other,
+}
+
+/// The bytes that could make `language` change tokenizer state on a line.
+pub fn state_change_bytes(language: LanguageId) -> ByteSet {
+	tables()[language.index()].state_bytes
+}
+
+/// The bytes at which the state scanner has to stop and test its patterns.
+///
+/// Everything else can be stepped over with a single bitmap test instead of a
+/// comparison against every comment and string delimiter the language has.
+pub fn scan_start_bytes(language: LanguageId) -> ByteSet {
+	tables()[language.index()].scan_bytes
 }
 
 pub fn classify_word(language: LanguageId, word: &str) -> WordClass {
@@ -965,6 +1045,86 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn a_line_without_the_state_bytes_can_never_change_state() {
+		use crate::tokenizer::{tokenize_line, LineState};
+
+		// Lines built only from characters outside the state set must leave the
+		// tokenizer in whatever state it started in. Only states the language can
+		// actually reach are meaningful: plain text, for instance, has exactly
+		// one, and feeding it a block-comment state would prove nothing.
+		fn reachable_states(language: LanguageId) -> Vec<LineState> {
+			let mut states = vec![LineState::Normal];
+			match language.get().syntax {
+				Syntax::Code(spec) => {
+					for index in 0..spec.block_comments.len() {
+						states.push(LineState::BlockComment(index as u8));
+					}
+					for (index, string) in spec.strings.iter().enumerate() {
+						if string.multiline {
+							states.push(LineState::MultilineString(index as u8));
+						}
+					}
+				}
+				Syntax::Markdown => states.push(LineState::CodeFence),
+				Syntax::Markup => {
+					states.push(LineState::InTag);
+					states.push(LineState::MarkupComment);
+				}
+				Syntax::Plain => {}
+			}
+			states
+		}
+		let samples = [
+			"let value = compute(1, 2);",
+			"    // not a block comment",
+			"if (a && b) { return 'text'; }",
+			"key: \"quoted value\", other: 42",
+			"# heading-ish text",
+			"日本語のテキストと identifier_1",
+			"",
+			"          ",
+		];
+
+		for language in all_languages() {
+			let needles = state_change_bytes(language);
+			for sample in samples {
+				if sample.bytes().any(|byte| needles.contains(byte)) {
+					continue;
+				}
+				let chars: Vec<char> = sample.chars().collect();
+				for state in reachable_states(language) {
+					let (_, next) = tokenize_line(language, &chars, state);
+					assert_eq!(
+						next,
+						state,
+						"{} changed state on {sample:?} despite containing none of its state bytes",
+						language.get().id
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn state_bytes_cover_the_delimiters_that_span_lines() {
+		let rust = language_by_id("rust").unwrap();
+		let needles = state_change_bytes(rust);
+		assert!(needles.contains(b'/'));
+		assert!(needles.contains(b'*'));
+		// A plain double quote cannot carry state in Rust, so it stays out.
+		assert!(!needles.contains(b'"'));
+
+		let python = language_by_id("python").unwrap();
+		// Python's triple quote can, so there it must be in.
+		assert!(state_change_bytes(python).contains(b'"'));
+
+		let ts = language_by_id("typescript").unwrap();
+		assert!(state_change_bytes(ts).contains(b'`'));
+
+		assert!(state_change_bytes(LanguageId::PLAIN_TEXT).is_empty());
 	}
 
 	#[test]

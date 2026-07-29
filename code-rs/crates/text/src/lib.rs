@@ -16,7 +16,7 @@ pub mod position;
 pub mod undo;
 pub mod word;
 
-pub use buffer::{EndOfLine, TextBuffer};
+pub use buffer::{ByteSet, EndOfLine, TextBuffer};
 pub use edit::TextEdit;
 pub use indent::{indent_width, leading_whitespace, visual_column, IndentStyle};
 pub use position::{Position, Range, Selection};

@@ -18,4 +18,4 @@ pub use language::{
 };
 pub use theme::{Color, Theme};
 pub use token::{Token, TokenKind};
-pub use tokenizer::{tokenize_line, LineState};
+pub use tokenizer::{next_line_state, tokenize_line, LineState};

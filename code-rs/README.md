@@ -178,9 +178,74 @@ Run `code-rs --config-path` to see where the files live on your machine.
 `CODE_RS_HOME` overrides the whole directory, which makes portable installs and
 sandboxed tests possible.
 
+## Performance
+
+Rust is here for one reason: the editor core is CPU- and memory-bound work on
+every keystroke, and that is where a native language pays. The claim is only
+worth making with numbers, so the numbers are committed:
+
+```bash
+cargo run --release -p code-rs-bench
+```
+
+The suite times what the editor really does on a keystroke or a frame, against a
+200,000-line document, and marks anything that misses a 60 Hz frame. `setup` is
+excluded from every measurement — an earlier version of the harness timed its
+own fixtures and made a 12 µs keystroke look like 40 ms.
+
+**Where it stands** (200k lines / 8.4 MB, release build):
+
+| Operation | Per op | vs. 16.67 ms frame |
+| --- | ---: | --- |
+| type a character | 11.7 µs | 1400× headroom |
+| type with 100 cursors | 783 µs | 21× headroom |
+| move the cursor | 3.5 µs | 4754× headroom |
+| undo a 2000-character run | 13.2 µs | 1263× headroom |
+| scroll (warm tokenization) | 82.7 µs | 202× headroom |
+| find next | 20.8 µs | 803× headroom |
+| bracket match | 6.3 µs | 2643× headroom |
+| jump into a cold document | 11.6 ms | fits |
+
+**What measuring actually changed.** Every one of these was found by running the
+suite, not by guessing:
+
+| Fix | Before | After |
+| --- | ---: | ---: |
+| Load a 48 MB file — three redundant copies of the text | 347 ms / 207 MB | 122 ms / 109 MB |
+| Cold jump — a rope tree descent per line | 187 ms | 11.6 ms |
+| Find-all — whole document flattened, two tree descents per match | 153 ms | 10.3 ms |
+| Find next | 373 µs | 20.8 µs |
+| Jump to the end of a 1M-line file | 937 ms | 267 ms |
+
+The cold-jump path is worth explaining, because it is the one place the
+architecture had to change rather than the code. Tokenization is stateful: to
+colour line 100,000 you need the state left by line 99,999, so a jump into a
+large file means walking everything before it. Three things now make that cheap:
+
+1. lines are walked with one sequential pass instead of a tree descent each;
+2. a line containing none of the language's *state bytes* cannot change the
+   state and is skipped without being looked at further — `"` is excluded for
+   languages where an unterminated string stops at the line break, which is what
+   makes the check pay;
+3. the lines that survive are scanned for **state only**, never tokenized into
+   vectors that would be thrown away, and that scan skips over any byte that
+   cannot begin a comment or a literal.
+
+Steps 2 and 3 are a second implementation of the tokenizer's state machine, so
+they are held against the real one by tests that compare the two across every
+language, every reachable start state, a corpus of awkward lines, and whole
+documents. A fast path that can silently disagree with the slow one is worse
+than no fast path.
+
+**For honesty, the parts that are not fast:** tokenizing an entire 200k-line
+document in one call takes ~450 ms. The editor never does this — it tokenizes
+viewports — but the number is in the suite rather than hidden. And the memory
+measurement above is the one that first came out *worse* than a naive
+`readFileSync` in Node; the three redundant copies were mine, not Rust's.
+
 ## Tests
 
-446 tests, covering everything from rope arithmetic to rendered terminal frames.
+462 tests, covering everything from rope arithmetic to rendered terminal frames.
 
 ```bash
 cargo test --workspace          # everything
@@ -199,6 +264,7 @@ cargo fmt --all -- --check
 | `tui` | 1,271 | 32 |
 | `gui` | 1,087 | 25 |
 | `app` | 397 | 11 |
+| `bench` | 470 | 6 |
 
 The terminal front-end renders into an in-memory backend, so the UI tests assert
 on real rendered output — syntax colours in specific cells, the selection
