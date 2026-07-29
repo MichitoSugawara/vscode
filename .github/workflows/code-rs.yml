@@ -1,0 +1,102 @@
+name: code-rs
+
+on:
+  push:
+    paths:
+      - 'code-rs/**'
+      - '.github/workflows/code-rs.yml'
+  pull_request:
+    paths:
+      - 'code-rs/**'
+      - '.github/workflows/code-rs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: code-rs
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: Linux
+          - os: macos-latest
+            name: macOS (Apple silicon)
+          - os: macos-13
+            name: macOS (Intel)
+          - os: windows-latest
+            name: Windows
+    steps:
+      - uses: actions/checkout@v4
+
+      # winit and glow link against the system windowing stack on Linux only;
+      # macOS and Windows use frameworks that ship with the OS.
+      - name: Install Linux windowing dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev
+
+      - name: Toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Release build
+        run: cargo build --release --workspace
+
+      # Renders one frame of the terminal UI without needing a TTY or a display,
+      # which is the closest thing to launching the editor on a CI machine.
+      - name: Smoke test
+        run: cargo run --release --bin code-rs -- --no-restore --screenshot 100x30 crates/text/src/lib.rs
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-rs-${{ matrix.os }}
+          path: |
+            code-rs/target/release/code-rs
+            code-rs/target/release/code-rs.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  cross-compile:
+    # Proves the tree still builds for the other platforms even when only the
+    # Linux job is run, which is what catches `cfg`-gated mistakes early.
+    name: Cross-compile check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux windowing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Add targets
+        run: rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin
+      - name: Check Windows
+        run: cargo check --workspace --target x86_64-pc-windows-msvc
+      - name: Check macOS (Apple silicon)
+        run: cargo check --workspace --target aarch64-apple-darwin
+      - name: Check macOS (Intel)
+        run: cargo check --workspace --target x86_64-apple-darwin

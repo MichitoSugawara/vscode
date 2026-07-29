@@ -1,0 +1,12 @@
+[package]
+name = "code-rs-syntax"
+description = "Language definitions, incremental tokenization and themes for Code-OSS Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+code-rs-text.workspace = true

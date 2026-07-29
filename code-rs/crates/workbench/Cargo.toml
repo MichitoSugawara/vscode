@@ -1,0 +1,20 @@
+[package]
+name = "code-rs-workbench"
+description = "Editor groups, commands, quick pick and session state for Code-OSS Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+code-rs-config.workspace = true
+code-rs-editor.workspace = true
+code-rs-fs.workspace = true
+code-rs-syntax.workspace = true
+code-rs-text.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

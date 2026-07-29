@@ -1,0 +1,29 @@
+[package]
+name = "code-rs"
+description = "Code-OSS Rust — a code editor in the shape of VS Code, written in Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+default-run = "code-rs"
+
+[[bin]]
+name = "code-rs"
+path = "src/main.rs"
+
+[dependencies]
+code-rs-config.workspace = true
+code-rs-editor.workspace = true
+code-rs-fs.workspace = true
+code-rs-gui.workspace = true
+code-rs-syntax.workspace = true
+code-rs-text.workspace = true
+code-rs-tui.workspace = true
+code-rs-workbench.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

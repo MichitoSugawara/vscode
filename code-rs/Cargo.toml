@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+	"crates/text",
+	"crates/syntax",
+	"crates/editor",
+	"crates/fs",
+	"crates/config",
+	"crates/workbench",
+	"crates/tui",
+	"crates/gui",
+	"app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+repository = "https://github.com/MichitoSugawara/vscode"
+authors = ["Code-OSS Rust contributors"]
+
+[workspace.dependencies]
+code-rs-text = { path = "crates/text", version = "0.1.0" }
+code-rs-syntax = { path = "crates/syntax", version = "0.1.0" }
+code-rs-editor = { path = "crates/editor", version = "0.1.0" }
+code-rs-fs = { path = "crates/fs", version = "0.1.0" }
+code-rs-config = { path = "crates/config", version = "0.1.0" }
+code-rs-workbench = { path = "crates/workbench", version = "0.1.0" }
+code-rs-tui = { path = "crates/tui", version = "0.1.0" }
+code-rs-gui = { path = "crates/gui", version = "0.1.0" }
+
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.29"
+dirs = "5.0"
+eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = "0.35"
+notify = "8.2"
+ratatui = "0.30"
+regex = "1.11"
+ropey = "1.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3"
+walkdir = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

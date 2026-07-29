@@ -1,0 +1,22 @@
+[package]
+name = "code-rs-gui"
+description = "Windowed front-end for Code-OSS Rust, built on egui/eframe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+code-rs-config.workspace = true
+code-rs-editor.workspace = true
+code-rs-fs.workspace = true
+code-rs-syntax.workspace = true
+code-rs-text.workspace = true
+code-rs-workbench.workspace = true
+eframe.workspace = true
+egui.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
