@@ -61,11 +61,16 @@ plus a `code-rs` command on your PATH. It installs Rust first if you do not have
 it:
 
 ```bash
-git clone --branch claude/vscode-oss-rust-rewrite-ryf1z4 \
+# --depth 1 matters: the full VS Code history is well over a gigabyte.
+git clone --depth 1 --single-branch \
+    --branch claude/vscode-oss-rust-rewrite-ryf1z4 \
     https://github.com/MichitoSugawara/vscode.git
 cd vscode/code-rs
 ./scripts/install-macos.sh
 ```
+
+The first build compiles the dependency tree and takes a few minutes; after
+that it is seconds.
 
 Then open it from Spotlight, or:
 

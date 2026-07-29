@@ -51,7 +51,7 @@ if [ ! -f "${WORKSPACE}/Cargo.toml" ]; then
 	say "Fetching the sources into ${WORKSPACE}…"
 	rm -rf "${TMPDIR:-/tmp}/code-rs-build"
 	mkdir -p "${TMPDIR:-/tmp}/code-rs-build"
-	git clone --depth 1 --branch claude/vscode-oss-rust-rewrite-ryf1z4 \
+	git clone --depth 1 --single-branch --branch claude/vscode-oss-rust-rewrite-ryf1z4 \
 		https://github.com/MichitoSugawara/vscode.git "${TMPDIR:-/tmp}/code-rs-build/vscode"
 	WORKSPACE="${TMPDIR:-/tmp}/code-rs-build/vscode/code-rs"
 fi
