@@ -54,6 +54,40 @@ incrementally.
 Where a VS Code behaviour was simplified, the code says so in a comment rather
 than pretending otherwise.
 
+## Installing on macOS
+
+One command builds it and installs `Code-OSS Rust.app` into `~/Applications`
+plus a `code-rs` command on your PATH. It installs Rust first if you do not have
+it:
+
+```bash
+git clone --branch claude/vscode-oss-rust-rewrite-ryf1z4 \
+    https://github.com/MichitoSugawara/vscode.git
+cd vscode/code-rs
+./scripts/install-macos.sh
+```
+
+Then open it from Spotlight, or:
+
+```bash
+code-rs ~/some/project        # window
+code-rs --tui ~/some/project  # terminal
+```
+
+Building locally is the recommended route, and not only out of caution: a binary
+downloaded from the internet is unsigned, so macOS quarantines it and refuses to
+launch. If you would rather take a prebuilt `.zip` from the
+[releases page](https://github.com/MichitoSugawara/vscode/releases), clear the
+flag after unzipping:
+
+```bash
+xattr -dr com.apple.quarantine "Code-OSS Rust.app"
+open "Code-OSS Rust.app"
+```
+
+Both Apple silicon and Intel are covered — the release build is a universal
+binary.
+
 ## Building and running
 
 Requires a stable Rust toolchain (1.82+).

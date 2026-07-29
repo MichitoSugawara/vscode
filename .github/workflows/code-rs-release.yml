@@ -1,0 +1,142 @@
+name: code-rs release
+
+# Produces downloadable builds. Trigger it by pushing a tag:
+#
+#     git tag code-rs-v0.1.0 && git push origin code-rs-v0.1.0
+#
+# or from the Actions tab with "Run workflow".
+
+on:
+  push:
+    tags:
+      - 'code-rs-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for the release (e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: code-rs
+
+jobs:
+  macos:
+    name: macOS (universal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add both architectures
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          cargo build --release --bin code-rs --target aarch64-apple-darwin
+          cargo build --release --bin code-rs --target x86_64-apple-darwin
+
+      # One binary that runs natively on Apple silicon and on Intel Macs.
+      - name: Make a universal binary
+        run: |
+          mkdir -p dist
+          lipo -create -output dist/code-rs \
+            target/aarch64-apple-darwin/release/code-rs \
+            target/x86_64-apple-darwin/release/code-rs
+          lipo -info dist/code-rs
+
+      - name: Bundle the app
+        run: |
+          chmod +x scripts/bundle-macos.sh
+          ./scripts/bundle-macos.sh dist/code-rs dist "${{ github.event.inputs.version || '0.1.0' }}"
+          cd dist && zip -qry code-rs-macos-universal.zip "Code-OSS Rust.app" code-rs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: code-rs-macos-universal
+          path: code-rs/dist/code-rs-macos-universal.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: cargo build --release --bin code-rs
+      - name: Package
+        run: |
+          mkdir dist
+          copy target\release\code-rs.exe dist\code-rs.exe
+          Compress-Archive -Path dist\code-rs.exe -DestinationPath dist\code-rs-windows-x64.zip
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: code-rs-windows-x64
+          path: code-rs/dist/code-rs-windows-x64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install windowing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
+      - name: Build
+        run: cargo build --release --bin code-rs
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/code-rs dist/code-rs
+          tar -czf dist/code-rs-linux-x64.tar.gz -C dist code-rs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: code-rs-linux-x64
+          path: code-rs/dist/code-rs-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true
+          body: |
+            Code-OSS Rust — a code editor in the shape of VS Code, written in Rust.
+
+            | Download | Platform |
+            | --- | --- |
+            | `code-rs-macos-universal.zip` | macOS, Apple silicon and Intel |
+            | `code-rs-windows-x64.zip` | Windows x64 |
+            | `code-rs-linux-x64.tar.gz` | Linux x64 |
+
+            **macOS:** these binaries are not code-signed, so Gatekeeper will
+            refuse to open them on first launch. Clear the quarantine flag after
+            unzipping:
+
+            ```bash
+            xattr -dr com.apple.quarantine "Code-OSS Rust.app"
+            open "Code-OSS Rust.app"
+            ```
+
+            Building from source avoids that entirely:
+
+            ```bash
+            cd code-rs && ./scripts/install-macos.sh
+            ```
