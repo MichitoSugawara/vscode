@@ -24,6 +24,20 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = "Darwin" ] || die "this installer is for macOS; on Linux or Windows run 'cargo build --release'"
 
+# --- the linker ------------------------------------------------------------
+# Rust compiles on its own but links with clang from the Command Line Tools.
+# Without them the build dies deep in a cargo error about a missing `cc`, so
+# check up front and say what to do about it.
+if ! xcode-select -p >/dev/null 2>&1; then
+	printf '\033[1;31merror:\033[0m %s\n' "Xcode Command Line Tools are missing (they provide the linker)." >&2
+	echo >&2
+	echo "  Install them, wait for the download to finish, then re-run this script:" >&2
+	echo >&2
+	echo "      xcode-select --install" >&2
+	echo >&2
+	exit 1
+fi
+
 # --- toolchain -------------------------------------------------------------
 if ! command -v cargo >/dev/null 2>&1; then
 	# rustup puts cargo here before the shell has been restarted.

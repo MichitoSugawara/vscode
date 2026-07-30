@@ -56,9 +56,20 @@ than pretending otherwise.
 
 ## Installing on macOS
 
-One command builds it and installs `Code-OSS Rust.app` into `~/Applications`
-plus a `code-rs` command on your PATH. It installs Rust first if you do not have
-it:
+Two things trip people up, so both are worth stating before the commands:
+
+1. **The code lives on the `claude/vscode-oss-rust-rewrite-ryf1z4` branch, not
+   `main`.** Cloning the default branch gets you the TypeScript VS Code tree and
+   no `code-rs/` directory at all.
+2. **Xcode Command Line Tools must be installed** — Rust compiles by itself but
+   links with clang from the Tools. `xcode-select --install` if you have never
+   done it; the installer checks and tells you.
+
+Beyond that macOS needs nothing: no Homebrew packages, no system libraries.
+
+One command then builds it and installs `Code-OSS Rust.app` into
+`~/Applications` plus a `code-rs` command on your PATH, fetching Rust first if
+you do not have it:
 
 ```bash
 # --depth 1 matters: the full VS Code history is well over a gigabyte.
